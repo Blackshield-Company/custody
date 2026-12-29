@@ -197,6 +197,13 @@ pub fn intake(root: &Path, file: &str, custodian: &str, notes: Option<&str>) -> 
     if !file_path.is_file() {
         bail!("file not found: {}", file_path.display());
     }
+    let canonical_root = root.canonicalize().context("resolving case folder")?;
+    let canonical_file = file_path
+        .canonicalize()
+        .with_context(|| format!("resolving {}", file_path.display()))?;
+    if !canonical_file.starts_with(&canonical_root) {
+        bail!("file must be inside the case folder: {file}");
+    }
     let digest = hash_file(&file_path)?;
     let entries = read_verified_log(root)?;
     if entries.iter().any(|e| e.file == file) {

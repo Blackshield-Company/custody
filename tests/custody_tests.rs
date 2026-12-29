@@ -633,3 +633,53 @@ fn verify_rejects_invalid_custody_actions_even_with_valid_hashes() {
         );
     }
 }
+
+#[test]
+fn intake_rejects_files_outside_case_folder_but_keeps_relative_inputs_working() {
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let outer =
+        std::env::temp_dir().join(format!("custody-intake-outer-{}-{n}", std::process::id()));
+    let _ = fs::remove_dir_all(&outer);
+    fs::create_dir_all(&outer).unwrap();
+    let root = outer.join("case");
+    fs::create_dir_all(&root).unwrap();
+    custody::init_case(&root, "CASE-PATH").unwrap();
+    fs::write(outer.join("outside.bin"), b"outside payload").unwrap();
+    fs::create_dir_all(root.join("sub")).unwrap();
+    fs::write(root.join("sub").join("evidence.bin"), b"nested payload").unwrap();
+    fs::write(root.join("local.bin"), b"local payload").unwrap();
+
+    for bad in ["../outside.bin", "sub/../../outside.bin"] {
+        let err = custody::intake(&root, bad, "Alice", None).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("case folder"),
+            "unexpected error for {bad}: {err:#}"
+        );
+        assert!(custody::read_log(&root).unwrap().is_empty());
+    }
+
+    custody::intake(&root, "sub/evidence.bin", "Alice", None).unwrap();
+    custody::intake(&root, "./local.bin", "Bob", None).unwrap();
+    assert!(custody::verify(&root).unwrap().ok());
+
+    let legacy = custody::Entry {
+        seq: 1,
+        timestamp: "2026-01-01T00:00:00Z".to_string(),
+        action: "intake".to_string(),
+        file: "../outside.bin".to_string(),
+        sha256: custody::hash_file(&outer.join("outside.bin")).unwrap(),
+        custodian: Some("Alice".to_string()),
+        from: None,
+        to: None,
+        notes: None,
+        prev_hash: custody::GENESIS_HASH.to_string(),
+        entry_hash: String::new(),
+    };
+    write_rehashed_entries(&root, vec![legacy]);
+    assert!(
+        custody::verify(&root).unwrap().ok(),
+        "existing log recording ../ path must still verify"
+    );
+
+    fs::remove_dir_all(&outer).unwrap();
+}
