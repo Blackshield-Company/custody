@@ -380,6 +380,7 @@ fn report_renders_empty_healthy_and_broken_chain_sections() {
 
     let entry = custody::intake(&case.root, "item.bin", "Alice", None).unwrap();
     let healthy = custody::report(&case.root).unwrap();
+    assert!(healthy.contains(&format!("- Genesis prev_hash: `{}`\n", entry.prev_hash)));
     assert!(healthy.contains(&format!("- Head entry_hash: `{}`\n", entry.entry_hash)));
     assert!(!healthy.lines().any(|line| line.starts_with("  - ")));
     assert_eq!(section_pipe_rows(&healthy, "## Custody Log").len(), 3);

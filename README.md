@@ -17,11 +17,15 @@ so any later alteration — to the evidence files or to the log itself — is de
 Every `intake` and `transfer` appends one JSON line to `.custody/custody.jsonl`:
 
 ```json
-{"seq":1,"timestamp":"2026-09-18T22:00:00Z","action":"intake","file":"photo.jpg","sha256":"…","custodian":"Officer Example","notes":"…","prev_hash":"0000…","entry_hash":"…"}
+{"seq":1,"timestamp":"2026-09-18T22:00:00Z","action":"intake","file":"photo.jpg","sha256":"…","custodian":"Officer Example","notes":"…","prev_hash":"a3f9…","entry_hash":"…"}
 ```
 
 - `sha256` — SHA-256 of the file at the moment of logging.
-- `prev_hash` — `entry_hash` of the previous entry (genesis is 64 zero chars).
+- `prev_hash` — `entry_hash` of the previous entry. For new logs, the first entry uses
+  SHA-256 of `custody-case-genesis\0` followed by the trimmed case ID, binding the log
+  to `.custody/case`. Legacy logs with a 64-zero genesis remain accepted without that
+  case-ID check. Logs with a case-derived genesis do not verify with released v0.1.0,
+  which expects the zero genesis.
 - `entry_hash` — SHA-256 of the canonical serialization of the entry, *including*
   `prev_hash`. This forms a hash chain: editing any field of any entry, reordering
   entries, or deleting entries breaks the chain and is caught by `custody verify`.

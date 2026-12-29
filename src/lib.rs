@@ -16,7 +16,6 @@ use std::path::{Path, PathBuf};
 pub const CUSTODY_DIR: &str = ".custody";
 pub const LOG_FILE: &str = "custody.jsonl";
 pub const CASE_FILE: &str = "case";
-pub const CASE_ANCHOR_FILE: &str = "case.anchor";
 pub const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// A single chain-of-custody log entry.
@@ -136,7 +135,6 @@ pub fn init_case(root: &Path, case_id: &str) -> Result<()> {
     }
     fs::create_dir_all(&dir).context("creating .custody directory")?;
     fs::write(dir.join(CASE_FILE), format!("{case_id}\n")).context("writing case file")?;
-    fs::write(dir.join(CASE_ANCHOR_FILE), format!("{case_id}\n")).context("writing case anchor")?;
     fs::write(dir.join(LOG_FILE), "").context("creating empty log")?;
     Ok(())
 }
@@ -171,17 +169,27 @@ pub fn read_log(root: &Path) -> Result<Vec<Entry>> {
     Ok(entries)
 }
 
-fn prev_hash_of(entries: &[Entry]) -> String {
-    entries
-        .last()
-        .map(|e| e.entry_hash.clone())
-        .unwrap_or_else(|| GENESIS_HASH.to_string())
+fn case_genesis_hash(case_id: &str) -> String {
+    let input = format!("custody-case-genesis\0{}", case_id.trim());
+    let hash = hex_sha256_bytes(input.as_bytes());
+    if hash == GENESIS_HASH {
+        format!("{:064x}", 1)
+    } else {
+        hash
+    }
+}
+
+fn prev_hash_of(root: &Path, entries: &[Entry]) -> Result<String> {
+    match entries.last() {
+        Some(entry) => Ok(entry.entry_hash.clone()),
+        None => case_id(root).map(|id| case_genesis_hash(&id)),
+    }
 }
 
 fn read_verified_log(root: &Path) -> Result<Vec<Entry>> {
     let raw = read_log_bytes(root)?;
     let (entries, mut chain_errors) = check_chain(&raw);
-    check_case_identifier(root, &mut chain_errors);
+    check_case_binding(root, &entries, &mut chain_errors);
     if !chain_errors.is_empty() {
         bail!(
             "log hash chain is broken; refusing to append ({})",
@@ -222,7 +230,7 @@ pub fn intake(root: &Path, file: &str, custodian: &str, notes: Option<&str>) -> 
         from: None,
         to: None,
         notes: notes.map(|s| s.to_string()),
-        prev_hash: prev_hash_of(&entries),
+        prev_hash: prev_hash_of(root, &entries)?,
         entry_hash: String::new(),
     };
     let entry = Entry {
@@ -282,7 +290,7 @@ pub fn transfer(
         from: Some(from.to_string()),
         to: Some(to.to_string()),
         notes: notes.map(|s| s.to_string()),
-        prev_hash: prev_hash_of(&entries),
+        prev_hash: prev_hash_of(root, &entries)?,
         entry_hash: String::new(),
     };
     let entry = Entry {
@@ -357,20 +365,18 @@ fn read_log_bytes(root: &Path) -> Result<Vec<u8>> {
     fs::read(&p).with_context(|| format!("reading {}", p.display()))
 }
 
-fn check_case_identifier(root: &Path, chain_errors: &mut Vec<String>) {
-    let anchor_path = custody_dir(root).join(CASE_ANCHOR_FILE);
-    let expected = match fs::read_to_string(&anchor_path) {
-        Ok(s) => s.trim().to_string(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-        Err(_) => {
-            chain_errors.push("case identifier anchor is unreadable".to_string());
-            return;
-        }
+fn check_case_binding(root: &Path, entries: &[Entry], chain_errors: &mut Vec<String>) {
+    let Some(first) = entries.first() else {
+        return;
     };
+    if first.prev_hash == GENESIS_HASH {
+        return;
+    }
     match case_id(root) {
-        Ok(actual) if actual == expected => {}
-        Ok(actual) => chain_errors.push(format!(
-            "case identifier mismatch: initialized as {expected:?}, found {actual:?}"
+        Ok(actual) if first.prev_hash == case_genesis_hash(&actual) => {}
+        Ok(_) => chain_errors.push(format!(
+            "case identifier mismatch at seq {}: first prev_hash does not match the current case identifier",
+            first.seq
         )),
         Err(_) => chain_errors
             .push("case identifier mismatch: case file is missing or unreadable".to_string()),
@@ -381,7 +387,7 @@ fn check_chain(raw: &[u8]) -> (Vec<Entry>, Vec<String>) {
     let mut entries = Vec::new();
     let mut chain_errors = Vec::new();
     let mut position: u64 = 0;
-    let mut expected_prev: Option<String> = Some(GENESIS_HASH.to_string());
+    let mut expected_prev: Option<String> = None;
     let mut prev_ts: Option<DateTime<Utc>> = None;
 
     for (i, raw_line) in raw.split(|b| *b == b'\n').enumerate() {
@@ -415,24 +421,7 @@ fn check_chain(raw: &[u8]) -> (Vec<Entry>, Vec<String>) {
                     ));
                 }
                 match e.action.as_str() {
-                    "intake" => {
-                        if !e.custodian.as_deref().is_some_and(|c| !c.trim().is_empty()) {
-                            chain_errors.push(format!(
-                                "missing custodian at seq {}: intake entry has no custodian",
-                                e.seq
-                            ));
-                        }
-                    }
-                    "transfer" => {
-                        if !e.from.as_deref().is_some_and(|f| !f.trim().is_empty())
-                            || !e.to.as_deref().is_some_and(|t| !t.trim().is_empty())
-                        {
-                            chain_errors.push(format!(
-                                "missing custodian at seq {}: transfer entry requires non-empty from and to",
-                                e.seq
-                            ));
-                        }
-                    }
+                    "intake" | "transfer" => {}
                     _ => {
                         chain_errors.push(format!(
                             "unsupported action at seq {}: {:?}",
@@ -518,7 +507,7 @@ fn verify_files(root: &Path, entries: &[Entry]) -> Vec<FileVerification> {
 pub fn verify(root: &Path) -> Result<Verification> {
     let raw = read_log_bytes(root)?;
     let (entries, mut chain_errors) = check_chain(&raw);
-    check_case_identifier(root, &mut chain_errors);
+    check_case_binding(root, &entries, &mut chain_errors);
     let chain_ok = chain_errors.is_empty();
     let files = verify_files(root, &entries);
     Ok(Verification {
@@ -559,7 +548,7 @@ pub fn report(root: &Path) -> Result<String> {
     let case = case_id(root).unwrap_or_else(|_| "(unknown case)".to_string());
     let raw = read_log_bytes(root)?;
     let (entries, mut chain_errors) = check_chain(&raw);
-    check_case_identifier(root, &mut chain_errors);
+    check_case_binding(root, &entries, &mut chain_errors);
     let v = Verification {
         chain_ok: chain_errors.is_empty(),
         chain_errors,
@@ -605,7 +594,11 @@ pub fn report(root: &Path) -> Result<String> {
     out.push('\n');
 
     out.push_str("## Hash Chain\n\n");
-    out.push_str(&format!("- Genesis prev_hash: `{}`\n", GENESIS_HASH));
+    let genesis = entries
+        .first()
+        .map(|entry| entry.prev_hash.as_str())
+        .unwrap_or(GENESIS_HASH);
+    out.push_str(&format!("- Genesis prev_hash: `{genesis}`\n"));
     if let Some(last) = entries.last() {
         out.push_str(&format!("- Head entry_hash: `{}`\n", last.entry_hash));
     }

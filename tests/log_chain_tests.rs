@@ -344,7 +344,7 @@ fn reordered_and_replayed_entries_fail_on_sequence_and_links_not_content_hashes(
     assert!(reordered
         .chain_errors
         .iter()
-        .any(|e| e == "prev_hash mismatch at seq 2: chain link broken"));
+        .any(|e| e == "prev_hash mismatch at seq 1: chain link broken"));
     assert!(!reordered
         .chain_errors
         .iter()
@@ -419,7 +419,7 @@ fn sequence_numbers_and_genesis_link_are_checked_even_with_recomputed_hashes() {
     write_entries(&temp.path, &fake_genesis);
     assert_eq!(
         custody::verify(&temp.path).unwrap().chain_errors,
-        vec!["prev_hash mismatch at seq 1: chain link broken".to_string()]
+        vec!["case identifier mismatch at seq 1: first prev_hash does not match the current case identifier".to_string()]
     );
 
     let mut relinked_only_first = build_chain(
@@ -471,6 +471,6 @@ fn append_completes_dangling_cr_and_accepts_whitespace_only_log() {
 
     let entry = custody::intake(&blank_temp.path, "a.bin", "Alice", None).unwrap();
     assert_eq!(entry.seq, 1);
-    assert_eq!(entry.prev_hash, custody::GENESIS_HASH);
+    assert_ne!(entry.prev_hash, custody::GENESIS_HASH);
     assert!(custody::verify(&blank_temp.path).unwrap().ok());
 }
