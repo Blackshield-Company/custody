@@ -384,6 +384,32 @@ fn check_chain(raw: &[u8]) -> (Vec<Entry>, Vec<String>) {
                         e.seq
                     ));
                 }
+                match e.action.as_str() {
+                    "intake" => {
+                        if e.custodian.as_deref().map_or(true, |c| c.trim().is_empty()) {
+                            chain_errors.push(format!(
+                                "missing custodian at seq {}: intake entry has no custodian",
+                                e.seq
+                            ));
+                        }
+                    }
+                    "transfer" => {
+                        if e.from.as_deref().map_or(true, |f| f.trim().is_empty())
+                            || e.to.as_deref().map_or(true, |t| t.trim().is_empty())
+                        {
+                            chain_errors.push(format!(
+                                "missing custodian at seq {}: transfer entry requires non-empty from and to",
+                                e.seq
+                            ));
+                        }
+                    }
+                    _ => {
+                        chain_errors.push(format!(
+                            "unsupported action at seq {}: {:?}",
+                            e.seq, e.action
+                        ));
+                    }
+                }
                 match DateTime::parse_from_rfc3339(&e.timestamp) {
                     Ok(dt) => {
                         let ts = dt.with_timezone(&Utc);

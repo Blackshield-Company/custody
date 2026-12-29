@@ -554,3 +554,82 @@ fn verify_rejects_out_of_order_timestamps_but_allows_equal_instants() {
         v.chain_errors
     );
 }
+
+fn write_rehashed_entries(root: &std::path::Path, mut entries: Vec<custody::Entry>) {
+    let mut prev_hash = custody::GENESIS_HASH.to_string();
+    let mut text = String::new();
+    for (i, e) in entries.iter_mut().enumerate() {
+        e.seq = i as u64 + 1;
+        e.prev_hash = prev_hash.clone();
+        e.entry_hash = e.compute_hash();
+        prev_hash = e.entry_hash.clone();
+        text.push_str(&serde_json::to_string(e).unwrap());
+        text.push('\n');
+    }
+    fs::write(custody::log_path(root), text).unwrap();
+}
+
+#[test]
+fn verify_rejects_invalid_custody_actions_even_with_valid_hashes() {
+    for action in ["audit", "bogus", ""] {
+        let case = TempCase::new("CASE-ACTION");
+        case.write_file("item.bin", b"payload");
+        custody::intake(&case.root, "item.bin", "Alice", None).unwrap();
+        let mut entry = custody::read_log(&case.root).unwrap().pop().unwrap();
+        entry.action = action.to_string();
+        write_rehashed_entries(&case.root, vec![entry]);
+
+        let v = custody::verify(&case.root).unwrap();
+        assert!(!v.chain_ok, "action {action:?} must fail chain: {v:?}");
+        assert!(!v.ok());
+        assert!(v.files[0].ok, "file hash itself still matches");
+        assert!(
+            v.chain_errors
+                .iter()
+                .any(|e| e.contains("unsupported action")),
+            "expected unsupported action error for {action:?}, got: {:?}",
+            v.chain_errors
+        );
+        assert!(custody::report(&case.root)
+            .unwrap()
+            .contains("**Overall result: FAIL**"));
+    }
+
+    for bad_custodian in [None, Some("   ".to_string())] {
+        let case = TempCase::new("CASE-NO-CUSTODIAN");
+        case.write_file("item.bin", b"payload");
+        custody::intake(&case.root, "item.bin", "Alice", None).unwrap();
+        let mut entry = custody::read_log(&case.root).unwrap().pop().unwrap();
+        entry.custodian = bad_custodian;
+        write_rehashed_entries(&case.root, vec![entry]);
+
+        let v = custody::verify(&case.root).unwrap();
+        assert!(
+            !v.chain_ok && !v.ok(),
+            "intake without custodian must fail: {v:?}"
+        );
+        assert!(
+            v.chain_errors.iter().any(|e| e.contains("custodian")),
+            "expected custodian error, got: {:?}",
+            v.chain_errors
+        );
+    }
+
+    for (from, to) in [(None, Some("Bob")), (Some("Alice"), None)] {
+        let case = TempCase::new("CASE-BAD-TRANSFER");
+        case.write_file("item.bin", b"payload");
+        custody::intake(&case.root, "item.bin", "Alice", None).unwrap();
+        let mut transfer = custody::read_log(&case.root).unwrap().pop().unwrap();
+        transfer.action = "transfer".to_string();
+        transfer.custodian = None;
+        transfer.from = from.map(str::to_string);
+        transfer.to = to.map(str::to_string);
+        write_rehashed_entries(&case.root, vec![transfer]);
+
+        let v = custody::verify(&case.root).unwrap();
+        assert!(
+            !v.chain_ok && !v.ok(),
+            "transfer missing party must fail: {v:?}"
+        );
+    }
+}
