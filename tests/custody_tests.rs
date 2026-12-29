@@ -201,3 +201,61 @@ fn report_renders_markdown_with_chain_status() {
     assert!(md.contains("video.mp4"));
     assert!(md.contains("**Overall result: PASS**"));
 }
+
+#[test]
+fn unknown_extra_field_in_log_line_breaks_verification() {
+    let case = TempCase::new("CASE-008");
+    case.write_file("evidence.bin", b"evidence bytes");
+    custody::intake(&case.root, "evidence.bin", "Officer Example", None).unwrap();
+    assert!(custody::verify(&case.root).unwrap().ok());
+
+    let log = custody::log_path(&case.root);
+    let text = fs::read_to_string(&log).unwrap();
+    let tampered = text.replacen('{', "{\"court_admissible\":true,", 1);
+    assert_ne!(text, tampered);
+    fs::write(&log, tampered).unwrap();
+
+    let v = custody::verify(&case.root).unwrap();
+    assert!(
+        !v.chain_ok,
+        "extra unhashed JSON field must break chain verification"
+    );
+    assert!(!v.ok());
+    assert!(custody::read_log(&case.root).is_err());
+}
+
+#[test]
+fn unparseable_log_line_reports_chain_failure_not_error() {
+    for corrupt in [
+        |line: &str| line[..line.len().min(25)].to_string(),
+        |line: &str| line.replacen("\"seq\":2", "\"seq\":\"two\"", 1),
+        |line: &str| format!("not json {line}"),
+    ] {
+        let case = TempCase::new("CASE-009");
+        case.write_file("a.dat", b"aaa");
+        case.write_file("b.dat", b"bbb");
+        custody::intake(&case.root, "a.dat", "Officer Example", None).unwrap();
+        custody::intake(&case.root, "b.dat", "Officer Example", None).unwrap();
+
+        let log = custody::log_path(&case.root);
+        let text = fs::read_to_string(&log).unwrap();
+        let lines: Vec<String> = text
+            .lines()
+            .enumerate()
+            .map(|(i, l)| if i == 1 { corrupt(l) } else { l.to_string() })
+            .collect();
+        fs::write(&log, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let v = custody::verify(&case.root).expect("verify should report, not error");
+        assert!(!v.chain_ok, "corrupted line must fail chain");
+        assert!(!v.ok());
+        assert!(
+            v.chain_errors.iter().any(|e| e.contains("line 2")),
+            "expected error mentioning line 2, got: {:?}",
+            v.chain_errors
+        );
+
+        let md = custody::report(&case.root).expect("report should render on broken chain");
+        assert!(md.contains("**Overall result: FAIL**"));
+    }
+}

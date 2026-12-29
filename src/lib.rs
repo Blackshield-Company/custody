@@ -23,6 +23,7 @@ pub const GENESIS_HASH: &str = "000000000000000000000000000000000000000000000000
 /// Field order matters: serde_json serializes struct fields in declaration
 /// order, which gives us a deterministic canonical serialization.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Entry {
     pub seq: u64,
     pub timestamp: String,
@@ -274,43 +275,69 @@ impl Verification {
     }
 }
 
-/// Verify hash-chain integrity of the entries and re-hash every file
-/// referenced in the log, comparing against the file's most recent entry.
-pub fn verify(root: &Path) -> Result<Verification> {
-    let entries = read_log(root)?;
-
-    // 1. Chain integrity.
-    let mut chain_errors = Vec::new();
-    let mut expected_prev = GENESIS_HASH.to_string();
-    for (i, e) in entries.iter().enumerate() {
-        let expect_seq = i as u64 + 1;
-        if e.seq != expect_seq {
-            chain_errors.push(format!(
-                "seq mismatch at position {}: expected {expect_seq}, found {}",
-                i + 1,
-                e.seq
-            ));
-        }
-        if e.prev_hash != expected_prev {
-            chain_errors.push(format!(
-                "prev_hash mismatch at seq {}: chain link broken",
-                e.seq
-            ));
-        }
-        let recomputed = e.compute_hash();
-        if recomputed != e.entry_hash {
-            chain_errors.push(format!(
-                "entry_hash mismatch at seq {}: entry contents were altered",
-                e.seq
-            ));
-        }
-        expected_prev = e.entry_hash.clone();
+fn read_log_bytes(root: &Path) -> Result<Vec<u8>> {
+    let p = log_path(root);
+    if !p.exists() {
+        bail!(
+            "no custody log found at {} — run `custody init CASEID` first",
+            p.display()
+        );
     }
-    let chain_ok = chain_errors.is_empty();
+    fs::read(&p).with_context(|| format!("reading {}", p.display()))
+}
 
-    // 2. Re-hash every referenced file; compare to its most recent logged hash.
+fn check_chain(raw: &[u8]) -> (Vec<Entry>, Vec<String>) {
+    let mut entries = Vec::new();
+    let mut chain_errors = Vec::new();
+    let mut position: u64 = 0;
+    let mut expected_prev: Option<String> = Some(GENESIS_HASH.to_string());
+
+    for (i, raw_line) in raw.split(|b| *b == b'\n').enumerate() {
+        if raw_line.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        position += 1;
+        let parsed = std::str::from_utf8(raw_line)
+            .map_err(|e| e.to_string())
+            .and_then(|s| serde_json::from_str::<Entry>(s.trim()).map_err(|e| e.to_string()));
+        match parsed {
+            Ok(e) => {
+                if e.seq != position {
+                    chain_errors.push(format!(
+                        "seq mismatch at position {position}: expected {position}, found {}",
+                        e.seq
+                    ));
+                }
+                if let Some(prev) = &expected_prev {
+                    if &e.prev_hash != prev {
+                        chain_errors.push(format!(
+                            "prev_hash mismatch at seq {}: chain link broken",
+                            e.seq
+                        ));
+                    }
+                }
+                if e.compute_hash() != e.entry_hash {
+                    chain_errors.push(format!(
+                        "entry_hash mismatch at seq {}: entry contents were altered",
+                        e.seq
+                    ));
+                }
+                expected_prev = Some(e.entry_hash.clone());
+                entries.push(e);
+            }
+            Err(err) => {
+                chain_errors.push(format!("invalid entry on log line {}: {err}", i + 1));
+                expected_prev = None;
+            }
+        }
+    }
+
+    (entries, chain_errors)
+}
+
+fn verify_files(root: &Path, entries: &[Entry]) -> Vec<FileVerification> {
     let mut seen: Vec<String> = Vec::new();
-    for e in &entries {
+    for e in entries {
         if !seen.contains(&e.file) {
             seen.push(e.file.clone());
         }
@@ -345,7 +372,16 @@ pub fn verify(root: &Path) -> Result<Verification> {
             detail,
         });
     }
+    files
+}
 
+/// Verify hash-chain integrity of the entries and re-hash every file
+/// referenced in the log, comparing against the file's most recent entry.
+pub fn verify(root: &Path) -> Result<Verification> {
+    let raw = read_log_bytes(root)?;
+    let (entries, chain_errors) = check_chain(&raw);
+    let chain_ok = chain_errors.is_empty();
+    let files = verify_files(root, &entries);
     Ok(Verification {
         chain_ok,
         chain_errors,
@@ -356,8 +392,13 @@ pub fn verify(root: &Path) -> Result<Verification> {
 /// Render a human-readable markdown custody report.
 pub fn report(root: &Path) -> Result<String> {
     let case = case_id(root).unwrap_or_else(|_| "(unknown case)".to_string());
-    let entries = read_log(root)?;
-    let v = verify(root)?;
+    let raw = read_log_bytes(root)?;
+    let (entries, chain_errors) = check_chain(&raw);
+    let v = Verification {
+        chain_ok: chain_errors.is_empty(),
+        chain_errors,
+        files: verify_files(root, &entries),
+    };
 
     let mut out = String::new();
     out.push_str(&format!("# Chain-of-Custody Report\n\n"));
