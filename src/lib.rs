@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 pub const CUSTODY_DIR: &str = ".custody";
 pub const LOG_FILE: &str = "custody.jsonl";
 pub const CASE_FILE: &str = "case";
+pub const CASE_ANCHOR_FILE: &str = "case.anchor";
 pub const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// A single chain-of-custody log entry.
@@ -135,6 +136,7 @@ pub fn init_case(root: &Path, case_id: &str) -> Result<()> {
     }
     fs::create_dir_all(&dir).context("creating .custody directory")?;
     fs::write(dir.join(CASE_FILE), format!("{case_id}\n")).context("writing case file")?;
+    fs::write(dir.join(CASE_ANCHOR_FILE), format!("{case_id}\n")).context("writing case anchor")?;
     fs::write(dir.join(LOG_FILE), "").context("creating empty log")?;
     Ok(())
 }
@@ -178,7 +180,8 @@ fn prev_hash_of(entries: &[Entry]) -> String {
 
 fn read_verified_log(root: &Path) -> Result<Vec<Entry>> {
     let raw = read_log_bytes(root)?;
-    let (entries, chain_errors) = check_chain(&raw);
+    let (entries, mut chain_errors) = check_chain(&raw);
+    check_case_identifier(root, &mut chain_errors);
     if !chain_errors.is_empty() {
         bail!(
             "log hash chain is broken; refusing to append ({})",
@@ -354,6 +357,26 @@ fn read_log_bytes(root: &Path) -> Result<Vec<u8>> {
     fs::read(&p).with_context(|| format!("reading {}", p.display()))
 }
 
+fn check_case_identifier(root: &Path, chain_errors: &mut Vec<String>) {
+    let anchor_path = custody_dir(root).join(CASE_ANCHOR_FILE);
+    let expected = match fs::read_to_string(&anchor_path) {
+        Ok(s) => s.trim().to_string(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(_) => {
+            chain_errors.push("case identifier anchor is unreadable".to_string());
+            return;
+        }
+    };
+    match case_id(root) {
+        Ok(actual) if actual == expected => {}
+        Ok(actual) => chain_errors.push(format!(
+            "case identifier mismatch: initialized as {expected:?}, found {actual:?}"
+        )),
+        Err(_) => chain_errors
+            .push("case identifier mismatch: case file is missing or unreadable".to_string()),
+    }
+}
+
 fn check_chain(raw: &[u8]) -> (Vec<Entry>, Vec<String>) {
     let mut entries = Vec::new();
     let mut chain_errors = Vec::new();
@@ -393,7 +416,7 @@ fn check_chain(raw: &[u8]) -> (Vec<Entry>, Vec<String>) {
                 }
                 match e.action.as_str() {
                     "intake" => {
-                        if e.custodian.as_deref().map_or(true, |c| c.trim().is_empty()) {
+                        if !e.custodian.as_deref().is_some_and(|c| !c.trim().is_empty()) {
                             chain_errors.push(format!(
                                 "missing custodian at seq {}: intake entry has no custodian",
                                 e.seq
@@ -401,8 +424,8 @@ fn check_chain(raw: &[u8]) -> (Vec<Entry>, Vec<String>) {
                         }
                     }
                     "transfer" => {
-                        if e.from.as_deref().map_or(true, |f| f.trim().is_empty())
-                            || e.to.as_deref().map_or(true, |t| t.trim().is_empty())
+                        if !e.from.as_deref().is_some_and(|f| !f.trim().is_empty())
+                            || !e.to.as_deref().is_some_and(|t| !t.trim().is_empty())
                         {
                             chain_errors.push(format!(
                                 "missing custodian at seq {}: transfer entry requires non-empty from and to",
@@ -494,7 +517,8 @@ fn verify_files(root: &Path, entries: &[Entry]) -> Vec<FileVerification> {
 /// referenced in the log, comparing against the file's most recent entry.
 pub fn verify(root: &Path) -> Result<Verification> {
     let raw = read_log_bytes(root)?;
-    let (entries, chain_errors) = check_chain(&raw);
+    let (entries, mut chain_errors) = check_chain(&raw);
+    check_case_identifier(root, &mut chain_errors);
     let chain_ok = chain_errors.is_empty();
     let files = verify_files(root, &entries);
     Ok(Verification {

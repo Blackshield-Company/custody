@@ -683,3 +683,54 @@ fn intake_rejects_files_outside_case_folder_but_keeps_relative_inputs_working() 
 
     fs::remove_dir_all(&outer).unwrap();
 }
+
+#[test]
+fn verify_detects_case_identifier_change() {
+    let case = TempCase::new("CASE-A");
+    case.write_file("item.bin", b"payload");
+    custody::intake(&case.root, "item.bin", "Alice", None).unwrap();
+    assert!(custody::verify(&case.root).unwrap().ok());
+
+    let case_file = custody::custody_dir(&case.root).join(custody::CASE_FILE);
+    fs::write(&case_file, "CASE-B\n").unwrap();
+
+    let v = custody::verify(&case.root).unwrap();
+    assert!(!v.chain_ok, "changed case id must fail verification: {v:?}");
+    assert!(!v.ok());
+    assert!(
+        v.chain_errors
+            .iter()
+            .any(|e| e.contains("case identifier mismatch")),
+        "expected case identifier error, got: {:?}",
+        v.chain_errors
+    );
+
+    let md = custody::report(&case.root).unwrap();
+    assert!(md.contains("\n**Case:** CASE-B\n"));
+
+    case.write_file("other.bin", b"other");
+    assert!(custody::intake(&case.root, "other.bin", "Alice", None).is_err());
+
+    fs::write(&case_file, "CASE-A\n").unwrap();
+    assert!(custody::verify(&case.root).unwrap().ok());
+
+    fs::remove_file(&case_file).unwrap();
+    assert!(!custody::verify(&case.root).unwrap().ok());
+}
+
+#[test]
+fn pre_existing_log_without_case_anchor_still_verifies() {
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let root = std::env::temp_dir().join(format!("custody-legacy-case-{}-{n}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let cdir = custody::custody_dir(&root);
+    fs::create_dir_all(&cdir).unwrap();
+    fs::write(cdir.join(custody::CASE_FILE), "CASE-LEGACY\n").unwrap();
+    fs::write(cdir.join(custody::LOG_FILE), "").unwrap();
+    fs::write(root.join("item.bin"), b"legacy payload").unwrap();
+
+    custody::intake(&root, "item.bin", "Alice", None).unwrap();
+    assert!(custody::verify(&root).unwrap().ok());
+
+    fs::remove_dir_all(&root).unwrap();
+}
