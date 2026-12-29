@@ -176,6 +176,18 @@ fn prev_hash_of(entries: &[Entry]) -> String {
         .unwrap_or_else(|| GENESIS_HASH.to_string())
 }
 
+fn read_verified_log(root: &Path) -> Result<Vec<Entry>> {
+    let raw = read_log_bytes(root)?;
+    let (entries, chain_errors) = check_chain(&raw);
+    if !chain_errors.is_empty() {
+        bail!(
+            "log hash chain is broken; refusing to append ({})",
+            chain_errors.join("; ")
+        );
+    }
+    Ok(entries)
+}
+
 /// Append an intake entry for `file`.
 pub fn intake(root: &Path, file: &str, custodian: &str, notes: Option<&str>) -> Result<Entry> {
     if custodian.trim().is_empty() {
@@ -186,7 +198,7 @@ pub fn intake(root: &Path, file: &str, custodian: &str, notes: Option<&str>) -> 
         bail!("file not found: {}", file_path.display());
     }
     let digest = hash_file(&file_path)?;
-    let entries = read_log(root)?;
+    let entries = read_verified_log(root)?;
     if entries.iter().any(|e| e.file == file) {
         bail!("{file} is already logged — use `custody transfer` to record a handoff");
     }
@@ -226,7 +238,7 @@ pub fn transfer(
     if !file_path.is_file() {
         bail!("file not found: {}", file_path.display());
     }
-    let entries = read_log(root)?;
+    let entries = read_verified_log(root)?;
     if !entries
         .iter()
         .any(|e| e.action == "intake" && e.file == file)
@@ -272,13 +284,28 @@ pub fn transfer(
 }
 
 fn append_entry(root: &Path, entry: &Entry) -> Result<()> {
-    use std::io::Write;
+    use std::io::{Read, Seek, SeekFrom, Write};
     let p = log_path(root);
     let mut f = fs::OpenOptions::new()
+        .read(true)
         .append(true)
         .open(&p)
         .with_context(|| format!("opening {} for append", p.display()))?;
-    let mut line = serde_json::to_string(entry).context("serializing entry")?;
+    let len = f.metadata().context("checking log size")?.len();
+    let needs_newline = if len > 0 {
+        f.seek(SeekFrom::End(-1)).context("seeking to end of log")?;
+        let mut last = [0u8; 1];
+        f.read_exact(&mut last)
+            .context("reading last byte of log")?;
+        last[0] != b'\n'
+    } else {
+        false
+    };
+    let mut line = String::new();
+    if needs_newline {
+        line.push('\n');
+    }
+    line.push_str(&serde_json::to_string(entry).context("serializing entry")?);
     line.push('\n');
     f.write_all(line.as_bytes())
         .context("appending log entry")?;

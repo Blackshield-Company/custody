@@ -319,3 +319,50 @@ fn init_rejects_invalid_case_id_without_creating_partial_dir() {
     custody::init_case(&sub, "CASE-013-SUB").unwrap();
     assert_eq!(custody::case_id(&sub).unwrap(), "CASE-013-SUB");
 }
+
+#[test]
+fn append_with_missing_trailing_newline_keeps_jsonl_valid() {
+    let case = TempCase::new("CASE-014");
+    case.write_file("a.dat", b"aaa");
+    case.write_file("b.dat", b"bbb");
+    case.write_file("c.dat", b"ccc");
+    custody::intake(&case.root, "a.dat", "Alice", None).unwrap();
+
+    let log = custody::log_path(&case.root);
+    let text = fs::read_to_string(&log).unwrap();
+    fs::write(&log, text.trim_end_matches('\n')).unwrap();
+    assert!(custody::verify(&case.root).unwrap().ok());
+
+    custody::intake(&case.root, "b.dat", "Bob", None).unwrap();
+    assert!(custody::verify(&case.root).unwrap().ok());
+
+    let text = fs::read_to_string(&log).unwrap();
+    fs::write(&log, text.trim_end_matches('\n')).unwrap();
+    custody::transfer(&case.root, "a.dat", "Alice", "Carol", None).unwrap();
+
+    let entries = custody::read_log(&case.root).unwrap();
+    assert_eq!(entries.len(), 3);
+    for (i, e) in entries.iter().enumerate() {
+        assert_eq!(e.seq, i as u64 + 1);
+    }
+    assert!(custody::verify(&case.root).unwrap().ok());
+}
+
+#[test]
+fn intake_and_transfer_refuse_to_append_to_broken_chain() {
+    let case = TempCase::new("CASE-015");
+    case.write_file("a.dat", b"aaa");
+    case.write_file("b.dat", b"bbb");
+    case.write_file("c.dat", b"ccc");
+    custody::intake(&case.root, "a.dat", "Alice", None).unwrap();
+    custody::intake(&case.root, "b.dat", "Bob", None).unwrap();
+
+    let log = custody::log_path(&case.root);
+    let text = fs::read_to_string(&log).unwrap();
+    let rest: String = text.lines().skip(1).map(|l| format!("{l}\n")).collect();
+    fs::write(&log, &rest).unwrap();
+
+    assert!(custody::intake(&case.root, "c.dat", "Carol", None).is_err());
+    assert!(custody::transfer(&case.root, "b.dat", "Bob", "Carol", None).is_err());
+    assert_eq!(fs::read_to_string(&log).unwrap(), rest);
+}
