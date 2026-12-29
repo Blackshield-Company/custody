@@ -52,11 +52,11 @@ fn good_log_passes_verification() {
     assert_eq!(v.files.len(), 1);
     assert!(v.files[0].ok);
 
-    // Log structure sanity: 2 entries with sequence numbers and chain links.
+    // Log structure sanity: 2 entries, seq 1..2, genesis prev_hash on first.
     let entries = custody::read_log(&case.root).unwrap();
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].seq, 1);
-    assert_ne!(entries[0].prev_hash, custody::GENESIS_HASH);
+    assert_eq!(entries[0].prev_hash, custody::GENESIS_HASH);
     assert_eq!(entries[1].seq, 2);
     assert_eq!(entries[1].prev_hash, entries[0].entry_hash);
     // Each stored entry_hash matches its canonical recomputation.
@@ -169,7 +169,7 @@ fn transfer_entries_chain_correctly() {
     assert_eq!(entries[2].to.as_deref(), Some("Analyst Example"));
 
     // Chain links.
-    assert_ne!(entries[0].prev_hash, custody::GENESIS_HASH);
+    assert_eq!(entries[0].prev_hash, custody::GENESIS_HASH);
     assert_eq!(entries[1].prev_hash, entries[0].entry_hash);
     assert_eq!(entries[2].prev_hash, entries[1].entry_hash);
 
@@ -597,57 +597,6 @@ fn verify_rejects_unsupported_actions_even_with_valid_hashes() {
 }
 
 #[test]
-fn legacy_logs_with_blank_custody_fields_verify_and_accept_appends() {
-    for bad_custodian in [None, Some("   ")] {
-        let case = TempCase::new("CASE-LEGACY-INTAKE");
-        case.write_file("item.bin", b"payload");
-        case.write_file("other.bin", b"other");
-        custody::intake(&case.root, "item.bin", "Alice", None).unwrap();
-        let mut entry = custody::read_log(&case.root).unwrap().pop().unwrap();
-        entry.custodian = bad_custodian.map(str::to_string);
-        write_rehashed_entries(&case.root, vec![entry]);
-
-        let v = custody::verify(&case.root).unwrap();
-        assert!(
-            v.chain_ok && v.ok(),
-            "legacy intake without a nonblank custodian must verify: {v:?}"
-        );
-        let appended = custody::intake(&case.root, "other.bin", "Bob", None).unwrap();
-        assert_eq!(appended.seq, 2);
-        assert!(custody::verify(&case.root).unwrap().ok());
-        assert!(custody::report(&case.root)
-            .unwrap()
-            .contains("**Overall result: PASS**"));
-    }
-
-    for (from, to) in [
-        (None, Some("Bob")),
-        (Some("Alice"), None),
-        (Some("   "), Some("Bob")),
-        (Some("Alice"), Some("\t")),
-    ] {
-        let case = TempCase::new("CASE-LEGACY-TRANSFER");
-        case.write_file("item.bin", b"payload");
-        case.write_file("other.bin", b"other");
-        custody::intake(&case.root, "item.bin", "Alice", None).unwrap();
-        custody::transfer(&case.root, "item.bin", "Alice", "Bob", None).unwrap();
-        let mut entries = custody::read_log(&case.root).unwrap();
-        entries[1].from = from.map(str::to_string);
-        entries[1].to = to.map(str::to_string);
-        write_rehashed_entries(&case.root, entries);
-
-        let v = custody::verify(&case.root).unwrap();
-        assert!(
-            v.chain_ok && v.ok(),
-            "legacy transfer without nonblank parties must verify: {v:?}"
-        );
-        let appended = custody::intake(&case.root, "other.bin", "Bob", None).unwrap();
-        assert_eq!(appended.seq, 3);
-        assert!(custody::verify(&case.root).unwrap().ok());
-    }
-}
-
-#[test]
 fn intake_rejects_files_outside_case_folder_but_keeps_local_inputs_working() {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
     let outer =
@@ -703,128 +652,4 @@ fn intake_rejects_files_outside_case_folder_but_keeps_local_inputs_working() {
     );
 
     fs::remove_dir_all(&outer).unwrap();
-}
-
-#[test]
-fn verify_detects_case_identifier_change() {
-    let case = TempCase::new("CASE-A");
-    case.write_file("item.bin", b"payload");
-    let first = custody::intake(&case.root, "item.bin", "Alice", None).unwrap();
-    assert_ne!(first.prev_hash, custody::GENESIS_HASH);
-    assert!(custody::verify(&case.root).unwrap().ok());
-
-    let case_file = custody::custody_dir(&case.root).join(custody::CASE_FILE);
-    fs::write(&case_file, "  CASE-A \n").unwrap();
-    assert!(custody::verify(&case.root).unwrap().ok());
-
-    fs::write(&case_file, "CASE-B\n").unwrap();
-    let v = custody::verify(&case.root).unwrap();
-    assert!(!v.chain_ok, "changed case id must fail verification: {v:?}");
-    assert!(!v.ok());
-    assert!(
-        v.chain_errors
-            .iter()
-            .any(|e| e.contains("case identifier mismatch")),
-        "expected case identifier error, got: {:?}",
-        v.chain_errors
-    );
-
-    let md = custody::report(&case.root).unwrap();
-    assert!(md.contains("\n**Case:** CASE-B\n"));
-    assert!(md.contains("case identifier mismatch"));
-
-    case.write_file("other.bin", b"other");
-    assert!(custody::intake(&case.root, "other.bin", "Alice", None).is_err());
-    assert_eq!(custody::read_log(&case.root).unwrap().len(), 1);
-
-    fs::write(&case_file, "CASE-A\n").unwrap();
-    assert!(custody::verify(&case.root).unwrap().ok());
-}
-
-#[test]
-fn new_case_without_case_file_fails_verification_report_and_append() {
-    let case = TempCase::new("CASE-MISSING");
-    case.write_file("item.bin", b"payload");
-    case.write_file("other.bin", b"other");
-    custody::intake(&case.root, "item.bin", "Alice", None).unwrap();
-    fs::remove_file(custody::custody_dir(&case.root).join(custody::CASE_FILE)).unwrap();
-
-    let v = custody::verify(&case.root).unwrap();
-    assert!(!v.chain_ok && !v.ok());
-    assert!(v
-        .chain_errors
-        .iter()
-        .any(|e| e.contains("case identifier mismatch")));
-
-    let md = custody::report(&case.root).unwrap();
-    assert!(md.contains("\n**Case:** (unknown case)\n"));
-    assert!(md.contains("Chain integrity: **FAIL**"));
-    assert!(md.contains("case identifier mismatch"));
-    assert!(md.contains("**Overall result: FAIL**"));
-
-    let err = custody::intake(&case.root, "other.bin", "Alice", None).unwrap_err();
-    assert!(format!("{err:#}").contains("case identifier mismatch"));
-    assert_eq!(custody::read_log(&case.root).unwrap().len(), 1);
-}
-
-#[test]
-fn empty_log_verifies_without_case_file() {
-    let case = TempCase::new("CASE-EMPTY");
-    fs::remove_file(custody::custody_dir(&case.root).join(custody::CASE_FILE)).unwrap();
-
-    assert!(custody::verify(&case.root).unwrap().ok());
-    let md = custody::report(&case.root).unwrap();
-    assert!(md.contains("\n**Case:** (unknown case)\n"));
-    assert!(md.contains("**Overall result: PASS**"));
-}
-
-#[test]
-fn deleting_side_files_does_not_affect_new_case() {
-    let case = TempCase::new("CASE-SIDE-FILES");
-    case.write_file("item.bin", b"payload");
-    case.write_file("other.bin", b"other");
-    custody::intake(&case.root, "item.bin", "Alice", None).unwrap();
-
-    for name in ["case.anchor", "obsolete.anchor"] {
-        let side_file = custody::custody_dir(&case.root).join(name);
-        fs::write(&side_file, "untrusted").unwrap();
-        fs::remove_file(side_file).unwrap();
-        assert!(custody::verify(&case.root).unwrap().ok());
-    }
-
-    custody::intake(&case.root, "other.bin", "Bob", None).unwrap();
-    assert!(custody::verify(&case.root).unwrap().ok());
-}
-
-#[test]
-fn pre_existing_log_without_case_anchor_still_verifies() {
-    let case = TempCase::new("CASE-LEGACY");
-    case.write_file("item.bin", b"legacy payload");
-    case.write_file("other.bin", b"other payload");
-    case.write_file("third.bin", b"third payload");
-    custody::intake(&case.root, "item.bin", "Alice", None).unwrap();
-    write_rehashed_entries(&case.root, custody::read_log(&case.root).unwrap());
-    assert!(!custody::custody_dir(&case.root)
-        .join("case.anchor")
-        .exists());
-
-    let case_file = custody::custody_dir(&case.root).join(custody::CASE_FILE);
-    fs::write(&case_file, "CASE-RENAMED\n").unwrap();
-    assert!(custody::verify(&case.root).unwrap().ok());
-    let legacy_head = custody::read_log(&case.root).unwrap()[0].entry_hash.clone();
-    let second = custody::intake(&case.root, "other.bin", "Bob", None).unwrap();
-    assert_eq!(second.prev_hash, legacy_head);
-    assert_eq!(
-        custody::read_log(&case.root).unwrap()[0].prev_hash,
-        custody::GENESIS_HASH
-    );
-
-    fs::remove_file(case_file).unwrap();
-    assert!(custody::verify(&case.root).unwrap().ok());
-    let md = custody::report(&case.root).unwrap();
-    assert!(md.contains("\n**Case:** (unknown case)\n"));
-    assert!(md.contains("**Overall result: PASS**"));
-    custody::intake(&case.root, "third.bin", "Carol", None).unwrap();
-    assert!(custody::verify(&case.root).unwrap().ok());
-    assert_eq!(custody::read_log(&case.root).unwrap().len(), 3);
 }

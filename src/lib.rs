@@ -169,27 +169,16 @@ pub fn read_log(root: &Path) -> Result<Vec<Entry>> {
     Ok(entries)
 }
 
-fn case_genesis_hash(case_id: &str) -> String {
-    let input = format!("custody-case-genesis\0{}", case_id.trim());
-    let hash = hex_sha256_bytes(input.as_bytes());
-    if hash == GENESIS_HASH {
-        format!("{:064x}", 1)
-    } else {
-        hash
-    }
-}
-
-fn prev_hash_of(root: &Path, entries: &[Entry]) -> Result<String> {
-    match entries.last() {
-        Some(entry) => Ok(entry.entry_hash.clone()),
-        None => case_id(root).map(|id| case_genesis_hash(&id)),
-    }
+fn prev_hash_of(entries: &[Entry]) -> String {
+    entries
+        .last()
+        .map(|e| e.entry_hash.clone())
+        .unwrap_or_else(|| GENESIS_HASH.to_string())
 }
 
 fn read_verified_log(root: &Path) -> Result<Vec<Entry>> {
     let raw = read_log_bytes(root)?;
-    let (entries, mut chain_errors) = check_chain(&raw);
-    check_case_binding(root, &entries, &mut chain_errors);
+    let (entries, chain_errors) = check_chain(&raw);
     if !chain_errors.is_empty() {
         bail!(
             "log hash chain is broken; refusing to append ({})",
@@ -230,7 +219,7 @@ pub fn intake(root: &Path, file: &str, custodian: &str, notes: Option<&str>) -> 
         from: None,
         to: None,
         notes: notes.map(|s| s.to_string()),
-        prev_hash: prev_hash_of(root, &entries)?,
+        prev_hash: prev_hash_of(&entries),
         entry_hash: String::new(),
     };
     let entry = Entry {
@@ -290,7 +279,7 @@ pub fn transfer(
         from: Some(from.to_string()),
         to: Some(to.to_string()),
         notes: notes.map(|s| s.to_string()),
-        prev_hash: prev_hash_of(root, &entries)?,
+        prev_hash: prev_hash_of(&entries),
         entry_hash: String::new(),
     };
     let entry = Entry {
@@ -365,29 +354,11 @@ fn read_log_bytes(root: &Path) -> Result<Vec<u8>> {
     fs::read(&p).with_context(|| format!("reading {}", p.display()))
 }
 
-fn check_case_binding(root: &Path, entries: &[Entry], chain_errors: &mut Vec<String>) {
-    let Some(first) = entries.first() else {
-        return;
-    };
-    if first.prev_hash == GENESIS_HASH {
-        return;
-    }
-    match case_id(root) {
-        Ok(actual) if first.prev_hash == case_genesis_hash(&actual) => {}
-        Ok(_) => chain_errors.push(format!(
-            "case identifier mismatch at seq {}: first prev_hash does not match the current case identifier",
-            first.seq
-        )),
-        Err(_) => chain_errors
-            .push("case identifier mismatch: case file is missing or unreadable".to_string()),
-    }
-}
-
 fn check_chain(raw: &[u8]) -> (Vec<Entry>, Vec<String>) {
     let mut entries = Vec::new();
     let mut chain_errors = Vec::new();
     let mut position: u64 = 0;
-    let mut expected_prev: Option<String> = None;
+    let mut expected_prev: Option<String> = Some(GENESIS_HASH.to_string());
     let mut prev_ts: Option<DateTime<Utc>> = None;
 
     for (i, raw_line) in raw.split(|b| *b == b'\n').enumerate() {
@@ -506,8 +477,7 @@ fn verify_files(root: &Path, entries: &[Entry]) -> Vec<FileVerification> {
 /// referenced in the log, comparing against the file's most recent entry.
 pub fn verify(root: &Path) -> Result<Verification> {
     let raw = read_log_bytes(root)?;
-    let (entries, mut chain_errors) = check_chain(&raw);
-    check_case_binding(root, &entries, &mut chain_errors);
+    let (entries, chain_errors) = check_chain(&raw);
     let chain_ok = chain_errors.is_empty();
     let files = verify_files(root, &entries);
     Ok(Verification {
@@ -547,8 +517,7 @@ fn md_line(s: &str) -> String {
 pub fn report(root: &Path) -> Result<String> {
     let case = case_id(root).unwrap_or_else(|_| "(unknown case)".to_string());
     let raw = read_log_bytes(root)?;
-    let (entries, mut chain_errors) = check_chain(&raw);
-    check_case_binding(root, &entries, &mut chain_errors);
+    let (entries, chain_errors) = check_chain(&raw);
     let v = Verification {
         chain_ok: chain_errors.is_empty(),
         chain_errors,
@@ -594,11 +563,7 @@ pub fn report(root: &Path) -> Result<String> {
     out.push('\n');
 
     out.push_str("## Hash Chain\n\n");
-    let genesis = entries
-        .first()
-        .map(|entry| entry.prev_hash.as_str())
-        .unwrap_or(GENESIS_HASH);
-    out.push_str(&format!("- Genesis prev_hash: `{genesis}`\n"));
+    out.push_str(&format!("- Genesis prev_hash: `{}`\n", GENESIS_HASH));
     if let Some(last) = entries.last() {
         out.push_str(&format!("- Head entry_hash: `{}`\n", last.entry_hash));
     }
