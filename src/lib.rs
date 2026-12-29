@@ -120,6 +120,12 @@ pub fn log_path(root: &Path) -> PathBuf {
 
 /// Initialize a new custody log for `case_id` under `root`.
 pub fn init_case(root: &Path, case_id: &str) -> Result<()> {
+    if case_id.trim().is_empty() {
+        bail!("case id must not be empty");
+    }
+    if case_id.contains('\n') || case_id.contains('\r') {
+        bail!("case id must not contain line breaks");
+    }
     let dir = custody_dir(root);
     if dir.exists() {
         bail!(
@@ -172,12 +178,18 @@ fn prev_hash_of(entries: &[Entry]) -> String {
 
 /// Append an intake entry for `file`.
 pub fn intake(root: &Path, file: &str, custodian: &str, notes: Option<&str>) -> Result<Entry> {
+    if custodian.trim().is_empty() {
+        bail!("custodian must not be empty");
+    }
     let file_path = root.join(file);
     if !file_path.is_file() {
         bail!("file not found: {}", file_path.display());
     }
     let digest = hash_file(&file_path)?;
     let entries = read_log(root)?;
+    if entries.iter().any(|e| e.file == file) {
+        bail!("{file} is already logged — use `custody transfer` to record a handoff");
+    }
     let entry = Entry {
         seq: entries.len() as u64 + 1,
         timestamp: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
@@ -207,13 +219,35 @@ pub fn transfer(
     to: &str,
     notes: Option<&str>,
 ) -> Result<Entry> {
+    if from.trim().is_empty() || to.trim().is_empty() {
+        bail!("from and to custodians must not be empty");
+    }
     let file_path = root.join(file);
     if !file_path.is_file() {
         bail!("file not found: {}", file_path.display());
     }
     let entries = read_log(root)?;
-    if !entries.iter().any(|e| e.file == file) {
+    if !entries
+        .iter()
+        .any(|e| e.action == "intake" && e.file == file)
+    {
         bail!("{file} has never been logged — run `custody intake {file} ...` first");
+    }
+    let current =
+        entries
+            .iter()
+            .rev()
+            .find(|e| e.file == file)
+            .and_then(|e| match e.action.as_str() {
+                "intake" => e.custodian.as_deref(),
+                "transfer" => e.to.as_deref(),
+                _ => None,
+            });
+    let Some(current) = current else {
+        bail!("no current custodian on record for {file}; refusing transfer");
+    };
+    if current.trim() != from.trim() {
+        bail!("cannot transfer {file} from '{from}': current custodian is '{current}'");
     }
     let digest = hash_file(&file_path)?;
     let entry = Entry {

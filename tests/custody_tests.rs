@@ -259,3 +259,63 @@ fn unparseable_log_line_reports_chain_failure_not_error() {
         assert!(md.contains("**Overall result: FAIL**"));
     }
 }
+
+#[test]
+fn intake_rejects_blank_custodian() {
+    let case = TempCase::new("CASE-010");
+    case.write_file("item.bin", b"data");
+    for bad in ["", "   ", "\t"] {
+        assert!(
+            custody::intake(&case.root, "item.bin", bad, None).is_err(),
+            "blank custodian {bad:?} must be rejected"
+        );
+    }
+    assert!(custody::read_log(&case.root).unwrap().is_empty());
+}
+
+#[test]
+fn duplicate_intake_is_rejected() {
+    let case = TempCase::new("CASE-011");
+    case.write_file("item.bin", b"data");
+    custody::intake(&case.root, "item.bin", "Alice", None).unwrap();
+    assert!(custody::intake(&case.root, "item.bin", "Bob", None).is_err());
+    assert!(custody::intake(&case.root, "item.bin", "Alice", None).is_err());
+    assert_eq!(custody::read_log(&case.root).unwrap().len(), 1);
+}
+
+#[test]
+fn transfer_enforces_current_custodian_and_nonblank_parties() {
+    let case = TempCase::new("CASE-012");
+    case.write_file("item.bin", b"data");
+    custody::intake(&case.root, "item.bin", "Alice", None).unwrap();
+
+    assert!(custody::transfer(&case.root, "item.bin", "Bob", "Carol", None).is_err());
+    assert!(custody::transfer(&case.root, "item.bin", "", "Carol", None).is_err());
+    assert!(custody::transfer(&case.root, "item.bin", "Alice", "   ", None).is_err());
+    assert_eq!(custody::read_log(&case.root).unwrap().len(), 1);
+
+    custody::transfer(&case.root, "item.bin", "Alice", "Bob", None).unwrap();
+
+    assert!(custody::transfer(&case.root, "item.bin", "Alice", "Carol", None).is_err());
+    custody::transfer(&case.root, "item.bin", "Bob", "Carol", None).unwrap();
+    assert_eq!(custody::read_log(&case.root).unwrap().len(), 3);
+    assert!(custody::verify(&case.root).unwrap().ok());
+}
+
+#[test]
+fn init_rejects_invalid_case_id_without_creating_partial_dir() {
+    let case = TempCase::new("CASE-013");
+    let sub = case.root.join("subcase");
+    fs::create_dir_all(&sub).unwrap();
+
+    for bad in ["", "   ", "CASE\nINJECTED"] {
+        assert!(
+            custody::init_case(&sub, bad).is_err(),
+            "case id {bad:?} must be rejected"
+        );
+        assert!(!custody::custody_dir(&sub).exists());
+    }
+
+    custody::init_case(&sub, "CASE-013-SUB").unwrap();
+    assert_eq!(custody::case_id(&sub).unwrap(), "CASE-013-SUB");
+}
