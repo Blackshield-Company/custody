@@ -325,7 +325,7 @@ fn report_escapes_multiline_backslash_pipe_and_html_combinations_exactly() {
 
     let md = custody::report(&case.root).unwrap();
     assert!(md.contains("\n**Case:** CASE\\|X line2 lone end &lt;b&gt;\\\\path\n"));
-    assert!(md.contains("**Overall result: PASS**"));
+    assert!(md.contains("**Overall result: FAIL**"));
 
     let rows = section_pipe_rows(&md, "## Custody Log");
     assert_eq!(rows.len(), 3);
@@ -335,6 +335,30 @@ fn report_escapes_multiline_backslash_pipe_and_html_combinations_exactly() {
     assert_eq!(entry_row.matches("<br>").count(), 6);
     assert!(!entry_row.contains("<b>"));
     assert!(!entry_row.contains("<tag>"));
+}
+
+#[test]
+fn report_detects_case_identifier_change() {
+    let case = CaseDir::new("CASE-A");
+    case.write("item.bin", b"payload");
+    custody::intake(&case.root, "item.bin", "Alice", None).unwrap();
+
+    let healthy = custody::report(&case.root).unwrap();
+    assert!(healthy.contains("Chain integrity: **PASS**"));
+    assert!(healthy.contains("**Overall result: PASS**"));
+
+    let case_file = case
+        .root
+        .join(custody::CUSTODY_DIR)
+        .join(custody::CASE_FILE);
+    fs::write(&case_file, "CASE-B\n").unwrap();
+
+    let md = custody::report(&case.root).unwrap();
+    assert!(md.contains("\n**Case:** CASE-B\n"));
+    assert!(md.contains("Chain integrity: **FAIL**"));
+    assert!(md.contains("case identifier mismatch"));
+    assert!(md.contains("**Overall result: FAIL**"));
+    assert!(!md.contains("**Overall result: PASS**"));
 }
 
 #[test]

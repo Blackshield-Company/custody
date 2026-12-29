@@ -558,7 +558,8 @@ fn md_line(s: &str) -> String {
 pub fn report(root: &Path) -> Result<String> {
     let case = case_id(root).unwrap_or_else(|_| "(unknown case)".to_string());
     let raw = read_log_bytes(root)?;
-    let (entries, chain_errors) = check_chain(&raw);
+    let (entries, mut chain_errors) = check_chain(&raw);
+    check_case_identifier(root, &mut chain_errors);
     let v = Verification {
         chain_ok: chain_errors.is_empty(),
         chain_errors,
