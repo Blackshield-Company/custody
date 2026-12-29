@@ -366,3 +366,104 @@ fn intake_and_transfer_refuse_to_append_to_broken_chain() {
     assert!(custody::transfer(&case.root, "b.dat", "Bob", "Carol", None).is_err());
     assert_eq!(fs::read_to_string(&log).unwrap(), rest);
 }
+
+fn count_unescaped_pipes(line: &str) -> usize {
+    let mut count = 0;
+    let mut backslashes = 0;
+    for ch in line.chars() {
+        if ch == '|' {
+            if backslashes % 2 == 0 {
+                count += 1;
+            }
+            backslashes = 0;
+        } else if ch == '\\' {
+            backslashes += 1;
+        } else {
+            backslashes = 0;
+        }
+    }
+    count
+}
+
+#[test]
+fn report_escapes_pipes_and_newlines_in_table_cells() {
+    let case = TempCase::new("CASE-016");
+    case.write_file("evidence.bin", b"evidence bytes");
+    custody::intake(
+        &case.root,
+        "evidence.bin",
+        "Alice | Bob\nSecond Line",
+        Some("seized | locker #4\nback\\slash and <tag>"),
+    )
+    .unwrap();
+    custody::transfer(
+        &case.root,
+        "evidence.bin",
+        "Alice | Bob\nSecond Line",
+        "Carol | Dave",
+        Some("line1\nline2 | end"),
+    )
+    .unwrap();
+
+    let pipe_file_entry = custody::Entry {
+        seq: 3,
+        timestamp: "2026-01-01T00:00:00Z".to_string(),
+        action: "intake".to_string(),
+        file: "pipe|name.jpg".to_string(),
+        sha256: custody::hash_file(&case.root.join("evidence.bin")).unwrap(),
+        custodian: Some("Dora".to_string()),
+        from: None,
+        to: None,
+        notes: Some("imported | record".to_string()),
+        prev_hash: custody::read_log(&case.root)
+            .unwrap()
+            .last()
+            .unwrap()
+            .entry_hash
+            .clone(),
+        entry_hash: String::new(),
+    };
+    let pipe_file_entry = custody::Entry {
+        entry_hash: pipe_file_entry.compute_hash(),
+        ..pipe_file_entry
+    };
+    let mut log_text = fs::read_to_string(custody::log_path(&case.root)).unwrap();
+    log_text.push_str(&format!(
+        "{}\n",
+        serde_json::to_string(&pipe_file_entry).unwrap()
+    ));
+    fs::write(custody::log_path(&case.root), log_text).unwrap();
+
+    let md = custody::report(&case.root).unwrap();
+    for (section, expected_rows) in [("## Custody Log", 5), ("## File Verification", 4)] {
+        let start = md.find(section).expect("section present") + section.len();
+        let rest = &md[start..];
+        let end = rest[1..].find("\n## ").map(|i| i + 1).unwrap_or(rest.len());
+        let table = &rest[..end];
+        let rows: Vec<&str> = table.lines().filter(|l| l.starts_with('|')).collect();
+        assert_eq!(
+            rows.len(),
+            expected_rows,
+            "unexpected row count in {section}: {table}"
+        );
+        let expected_pipes = count_unescaped_pipes(rows[0]);
+        for row in &rows {
+            assert_eq!(
+                count_unescaped_pipes(row),
+                expected_pipes,
+                "row column count changed: {row}"
+            );
+        }
+    }
+
+    assert!(md.contains("Alice \\| Bob<br>Second Line"));
+    assert!(md.contains("seized \\| locker #4<br>back"));
+    assert!(md.contains("<br>"));
+    assert!(md.contains("&lt;tag&gt;"));
+    assert!(md.contains("`pipe\\|name.jpg`"));
+
+    let case_file = custody::custody_dir(&case.root).join(custody::CASE_FILE);
+    fs::write(case_file, "CASE-X\n## Injected Heading\n").unwrap();
+    let md = custody::report(&case.root).unwrap();
+    assert!(!md.contains("\n## Injected Heading"));
+}

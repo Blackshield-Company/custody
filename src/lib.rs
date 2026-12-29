@@ -450,6 +450,32 @@ pub fn verify(root: &Path) -> Result<Verification> {
     })
 }
 
+fn md_cell(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '|' => out.push_str("\\|"),
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push_str("<br>");
+            }
+            '\n' => out.push_str("<br>"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn md_line(s: &str) -> String {
+    md_cell(s).replace("<br>", " ")
+}
+
 /// Render a human-readable markdown custody report.
 pub fn report(root: &Path) -> Result<String> {
     let case = case_id(root).unwrap_or_else(|_| "(unknown case)".to_string());
@@ -463,7 +489,7 @@ pub fn report(root: &Path) -> Result<String> {
 
     let mut out = String::new();
     out.push_str(&format!("# Chain-of-Custody Report\n\n"));
-    out.push_str(&format!("**Case:** {case}\n\n"));
+    out.push_str(&format!("**Case:** {}\n\n", md_line(&case)));
     out.push_str(&format!(
         "**Report generated (UTC):** {}\n\n",
         Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
@@ -489,12 +515,12 @@ pub fn report(root: &Path) -> Result<String> {
         out.push_str(&format!(
             "| {} | {} | {} | `{}` | `{}` | {} | {} |\n",
             e.seq,
-            e.timestamp,
-            e.action,
-            e.file,
-            e.sha256,
-            who,
-            e.notes.as_deref().unwrap_or("")
+            md_cell(&e.timestamp),
+            md_cell(&e.action),
+            md_cell(&e.file),
+            md_cell(&e.sha256),
+            md_cell(&who),
+            md_cell(e.notes.as_deref().unwrap_or(""))
         ));
     }
     out.push('\n');
@@ -509,7 +535,7 @@ pub fn report(root: &Path) -> Result<String> {
         if v.chain_ok { "PASS" } else { "FAIL" }
     ));
     for err in &v.chain_errors {
-        out.push_str(&format!("  - {err}\n"));
+        out.push_str(&format!("  - {}\n", md_line(err)));
     }
     if !v.chain_errors.is_empty() {
         out.push('\n');
@@ -521,11 +547,11 @@ pub fn report(root: &Path) -> Result<String> {
     for f in &v.files {
         out.push_str(&format!(
             "| `{}` | `{}` | `{}` | {} ({}) |\n",
-            f.file,
-            f.logged_sha256,
-            f.current_sha256.as_deref().unwrap_or("(missing)"),
+            md_cell(&f.file),
+            md_cell(&f.logged_sha256),
+            md_cell(f.current_sha256.as_deref().unwrap_or("(missing)")),
             if f.ok { "PASS" } else { "FAIL" },
-            f.detail
+            md_cell(&f.detail)
         ));
     }
     out.push('\n');
