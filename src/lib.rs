@@ -6,7 +6,7 @@
 //! field of any entry — or reordering/deleting entries — is detectable.
 
 use anyhow::{bail, Context, Result};
-use chrono::{SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -352,6 +352,7 @@ fn check_chain(raw: &[u8]) -> (Vec<Entry>, Vec<String>) {
     let mut chain_errors = Vec::new();
     let mut position: u64 = 0;
     let mut expected_prev: Option<String> = Some(GENESIS_HASH.to_string());
+    let mut prev_ts: Option<DateTime<Utc>> = None;
 
     for (i, raw_line) in raw.split(|b| *b == b'\n').enumerate() {
         if raw_line.iter().all(|b| b.is_ascii_whitespace()) {
@@ -382,6 +383,26 @@ fn check_chain(raw: &[u8]) -> (Vec<Entry>, Vec<String>) {
                         "entry_hash mismatch at seq {}: entry contents were altered",
                         e.seq
                     ));
+                }
+                match DateTime::parse_from_rfc3339(&e.timestamp) {
+                    Ok(dt) => {
+                        let ts = dt.with_timezone(&Utc);
+                        if let Some(prev) = prev_ts {
+                            if ts < prev {
+                                chain_errors.push(format!(
+                                    "timestamp out of order at seq {}: {} is earlier than previous entry",
+                                    e.seq, e.timestamp
+                                ));
+                            }
+                        }
+                        prev_ts = Some(ts);
+                    }
+                    Err(_) => {
+                        chain_errors.push(format!(
+                            "invalid timestamp at seq {}: {:?} is not a valid RFC3339 timestamp",
+                            e.seq, e.timestamp
+                        ));
+                    }
                 }
                 expected_prev = Some(e.entry_hash.clone());
                 entries.push(e);

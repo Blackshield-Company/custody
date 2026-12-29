@@ -467,3 +467,90 @@ fn report_escapes_pipes_and_newlines_in_table_cells() {
     let md = custody::report(&case.root).unwrap();
     assert!(!md.contains("\n## Injected Heading"));
 }
+
+fn write_log_with_timestamps(case: &TempCase, file: &str, timestamps: &[&str]) {
+    case.write_file(file, b"timestamp test evidence");
+    let digest = custody::hash_file(&case.root.join(file)).unwrap();
+    let mut prev_hash = custody::GENESIS_HASH.to_string();
+    let mut lines = String::new();
+    for (i, ts) in timestamps.iter().enumerate() {
+        let e = custody::Entry {
+            seq: i as u64 + 1,
+            timestamp: (*ts).to_string(),
+            action: "intake".to_string(),
+            file: file.to_string(),
+            sha256: digest.clone(),
+            custodian: Some("Officer Example".to_string()),
+            from: None,
+            to: None,
+            notes: None,
+            prev_hash: prev_hash.clone(),
+            entry_hash: String::new(),
+        };
+        let e = custody::Entry {
+            entry_hash: e.compute_hash(),
+            ..e
+        };
+        prev_hash = e.entry_hash.clone();
+        lines.push_str(&format!("{}\n", serde_json::to_string(&e).unwrap()));
+    }
+    fs::write(custody::log_path(&case.root), lines).unwrap();
+}
+
+#[test]
+fn verify_rejects_malformed_timestamps_even_with_valid_hashes() {
+    let case = TempCase::new("CASE-017");
+    write_log_with_timestamps(&case, "item.bin", &["not-a-timestamp"]);
+
+    let v = custody::verify(&case.root).unwrap();
+    assert!(!v.chain_ok, "malformed timestamp must fail chain");
+    assert!(!v.ok());
+    assert!(
+        v.chain_errors
+            .iter()
+            .any(|e| e.contains("invalid timestamp")),
+        "expected invalid timestamp error, got: {:?}",
+        v.chain_errors
+    );
+}
+
+#[test]
+fn verify_rejects_out_of_order_timestamps_but_allows_equal_instants() {
+    let ok_case = TempCase::new("CASE-018");
+    write_log_with_timestamps(
+        &ok_case,
+        "item.bin",
+        &[
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T01:00:00+01:00",
+        ],
+    );
+    let v = custody::verify(&ok_case.root).unwrap();
+    assert!(v.chain_ok, "equal instants must pass: {:?}", v.chain_errors);
+    assert!(v.ok());
+
+    let bad_case = TempCase::new("CASE-019");
+    write_log_with_timestamps(
+        &bad_case,
+        "item.bin",
+        &["2026-01-01T00:00:00Z", "2026-01-01T01:00:00+02:00"],
+    );
+    let v = custody::verify(&bad_case.root).unwrap();
+    assert!(
+        !v.chain_ok,
+        "timestamp going backwards by instant must fail chain"
+    );
+    assert!(
+        v.chain_errors.iter().any(|e| e.contains("timestamp")),
+        "expected timestamp ordering error, got: {:?}",
+        v.chain_errors
+    );
+    assert!(
+        !v.chain_errors
+            .iter()
+            .any(|e| e.contains("entry_hash mismatch") || e.contains("prev_hash mismatch")),
+        "hashes and links should be valid in this test: {:?}",
+        v.chain_errors
+    );
+}
